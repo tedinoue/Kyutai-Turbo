@@ -9,20 +9,34 @@ Built for near-zero-latency local audio generation with native BF16 `safetensors
 
 ## Benchmarks & Footprint
 
-Measured on a laptop (**Intel/x86_64 CPU + NVIDIA GeForce RTX 3060 Laptop GPU, 6 GB VRAM, `sm_86`**) against the official Python `pocket-tts` CPU runtime on identical cloned voices and prompts:
+### 1. All Four Engines at a Glance
 
-| Metric | Python `pocket-tts` (CPU) | **`kyutai_turbo_cpu` (C++20 AVX2 + OpenMP)** | **`kyutai_turbo` (RTX 3060 + CUDA Graphs)** |
+| Engine | Runtime / Deps | Binary Size | GPU VRAM | Host RAM (RSS) | Cold Load | Speed (RTF) | PyTorch Latent Parity |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Python `pocket-tts`** (CPU baseline) | Python + PyTorch (~3 GB venv) | ~3 GB env | `0 MiB` | `860 – 1,966 MiB` | `~5,000 ms` | `2.7x` RT (`0.37`) *(x86_64)* | baseline |
+| **`kyutai_turbo_cpu`** (C++20 SIMD + OpenMP) | `g++` + OpenMP | **`213 KB`** *(x86)* / `222 KB` *(ARM64)* | **`0 MiB`** | **`442 MiB`** | **`152 – 168 ms`** | **`4.0x` RT** (`0.25`) *(x86_64)* · **`1.64x` RT** (`0.61`) *(ARM64)* | `mean_abs_err = 0.000004` |
+| **`kyutai_turbo_rs`** (Pure Rust SIMD) | **Zero external crates** (`std` only) | **`581 KB`** *(stripped)* | **`0 MiB`** | **`409 MiB`** | **`217 ms`** | **`1.65x` RT** (`0.61`) *(ARM64 head-to-head)* | `mean_abs_err = 0.000005` |
+| **`kyutai_turbo`** (C++20/CUDA + CUDA Graphs) | CUDA + cuBLAS | **`1.4 MB`** | **`485 MiB`** *(model + 4 voices + graphs)* | **`332 MiB`** | **`230 ms`** | **`27.1 – 28.0x` RT** (`0.036`) *(RTX 3060)* | `frame 0 max = 0.000221` |
+
+### 2. Per-Clip Timing on x86_64 Laptop + RTX 3060 (6 GB, `sm_86`)
+
+| Clip | Python `pocket-tts` (CPU) | **`kyutai_turbo_cpu` (C++20 AVX2 + OpenMP)** | **`kyutai_turbo` (RTX 3060 + CUDA Graphs)** |
 |---|---:|---:|---:|
-| **Binary / Runtime** | Python + PyTorch (~3 GB venv) | **`213 KB` single binary** (zero Python/GPU) | **`1.4 MB` single binary** (zero Python) |
-| **GPU VRAM (total resident)** | `0 MiB` | **`0 MiB`** | **`485 MiB`** *(model + 4 voices + graphs)* |
-| **Host RAM (RSS)** | `860 – 1,966 MiB` | **`442 MiB`** | **`332 MiB`** |
-| **Cold load (model + voice)** | `~5,000 ms` | **`152 – 168 ms`** | **`230 ms`** *(server ready w/ 4 voices: `1.26 s`)* |
-| **5.12 s clip** | `1,726 ms` (`2.7x` RT) | **`1,291 ms`** (**`4.0x` RT**, `RTF 0.25`) | **`188.7 ms`** (**`27.1x` RT**, `RTF 0.037`) |
-| **6.32 s clip** | `2,259 ms` (`2.7x` RT) | **`1,559 ms`** (**`4.1x` RT**, `RTF 0.25`) | **`225.6 ms`** (**`28.0x` RT**, `RTF 0.036`) |
-| **8.72 s clip** | `3,234 ms` (`2.7x` RT) | **`2,192 ms`** (**`4.0x` RT**, `RTF 0.25`) | **`313.1 ms`** (**`27.9x` RT**, `RTF 0.036`) |
-| **Per-frame time (`80 ms` chunk)** | `~29 ms` | **`~20 ms`** | **`~2.9 ms`** |
+| **5.12 s clip** | `1,726 ms` (`2.7x` RT) | **`1,291 ms`** (**`4.0x` RT**) | **`188.7 ms`** (**`27.1x` RT**) |
+| **6.32 s clip** | `2,259 ms` (`2.7x` RT) | **`1,559 ms`** (**`4.1x` RT**) | **`225.6 ms`** (**`28.0x` RT**) |
+| **8.72 s clip** | `3,234 ms` (`2.7x` RT) | **`2,192 ms`** (**`4.0x` RT**) | **`313.1 ms`** (**`27.9x` RT**) |
+| **Per-frame (`80 ms` chunk)** | `~29 ms` | **`~20 ms`** | **`~2.9 ms`** |
 
-Numerical parity verified layer-by-layer against PyTorch (`kyutai_turbo_cpu`: `latent mean_abs_err = 0.000004`, `max_abs_err = 0.000065`; `kyutai_turbo` CUDA: `frame 0 latent max_abs_err = 0.000221`, `waveform max_abs_err = 0.000024`).
+### 3. Head-to-Head C++20 vs. Pure Rust on ARM64 NEON
+
+| Metric | **`kyutai_turbo_cpu` (C++20 + OpenMP + NEON)** | **`kyutai_turbo_rs` (Pure Rust + NEON, 0 crates)** |
+|---|---:|---:|
+| **Compile time** | `~2 s` | **`4.09 s`** *(offline, zero downloads)* |
+| **Binary size** | `222 KB` | `581 KB` *(stripped)* |
+| **Host RAM (RSS)** | `441 MiB` | **`409 MiB`** |
+| **Cold load** | `160 ms` | `217 ms` |
+| **Speed (ARM64 NEON)** | `1.64x` RT (`RTF 0.61`) | **`1.65x` RT** (`RTF 0.61`) |
+| **PyTorch latent parity** | `mean_abs_err = 0.000004` (`max 0.000065`) | `mean_abs_err = 0.000005` (`max 0.000072`) |
 
 ## Key Features
 
