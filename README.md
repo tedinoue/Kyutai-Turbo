@@ -1,5 +1,7 @@
 # Kyutai-Turbo
 
+![Kyutai-Turbo Four-Way Engine Comparison](assets/kyutai_turbo_comparison.png)
+
 Standalone, zero-Python **C++20** (**CUDA + CUDA Graphs** and **CPU SIMD + OpenMP**) and **zero-dependency Rust** (**CPU SIMD + lock-free thread pool**) inference engines and HTTP servers for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
 
 Built for near-zero-latency local audio generation with native BF16 `safetensors` loading, built-in loudness normalization, and a drop-in HTTP API — pick whichever binary fits your machine:
