@@ -236,6 +236,60 @@ private:
         }
     }
 
+    static void append_utf8_codepoint(std::string& out, uint32_t cp) {
+        // Map common typographic punctuation directly to speech-friendly ASCII
+        switch (cp) {
+            case 0x2014: case 0x2013: case 0x2012: case 0x2015: out += ", "; return; // em/en dash
+            case 0x2018: case 0x2019: case 0x2032: out.push_back('\''); return;      // curly single quotes
+            case 0x201C: case 0x201D: case 0x2033: out.push_back('"'); return;       // curly double quotes
+            case 0x2026: out += "..."; return;                                       // ellipsis
+            case 0x00A0: case 0x2009: case 0x202F: out.push_back(' '); return;       // non-breaking/thin space
+            default: break;
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(' ');
+        }
+    }
+
+    static std::string sanitize_tts_text(const std::string& in) {
+        std::string out;
+        out.reserve(in.size());
+        size_t i = 0;
+        while (i < in.size()) {
+            unsigned char c = static_cast<unsigned char>(in[i]);
+            if (c < 0x80) {
+                out.push_back(static_cast<char>(c));
+                ++i;
+            } else if ((c & 0xE0) == 0xC0 && i + 1 < in.size()) {
+                uint32_t cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(in[i + 1]) & 0x3F);
+                append_utf8_codepoint(out, cp);
+                i += 2;
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < in.size()) {
+                uint32_t cp = ((c & 0x0F) << 12) |
+                              ((static_cast<unsigned char>(in[i + 1]) & 0x3F) << 6) |
+                              (static_cast<unsigned char>(in[i + 2]) & 0x3F);
+                append_utf8_codepoint(out, cp);
+                i += 3;
+            } else if ((c & 0xF8) == 0xF0 && i + 3 < in.size()) {
+                // Drop 4-byte emoji / supplementary symbols rather than feeding junk to SentencePiece
+                out.push_back(' ');
+                i += 4;
+            } else {
+                ++i;
+            }
+        }
+        return out;
+    }
+
     static std::string extract_json_str(const std::string& body, const std::string& key) {
         std::string needle = "\"" + key + "\"";
         size_t p = body.find(needle);
@@ -247,8 +301,27 @@ private:
         ++p;
         std::string out;
         while (p < body.size() && body[p] != '"') {
-            if (body[p] == '\\' && p + 1 < body.size()) { ++p; out.push_back(body[p]); }
-            else out.push_back(body[p]);
+            if (body[p] == '\\' && p + 1 < body.size()) {
+                ++p;
+                char esc = body[p];
+                if (esc == 'n') out.push_back(' ');
+                else if (esc == 'r') {}
+                else if (esc == 't') out.push_back(' ');
+                else if (esc == 'u' && p + 4 < body.size()) {
+                    std::string hex = body.substr(p + 1, 4);
+                    try {
+                        uint32_t cp = static_cast<uint32_t>(std::stoul(hex, nullptr, 16));
+                        append_utf8_codepoint(out, cp);
+                        p += 4;
+                    } catch (...) {
+                        out.push_back(' ');
+                    }
+                } else {
+                    out.push_back(esc);
+                }
+            } else {
+                out.push_back(body[p]);
+            }
             ++p;
         }
         return out;
@@ -339,6 +412,7 @@ private:
             }
             temp = std::max(0.0f, std::min(1.5f, temp));
             speed = std::max(0.5f, std::min(2.0f, speed));
+            text = sanitize_tts_text(text);
             if (voice.empty()) voice = default_voice_;
             if (text.empty()) {
                 std::string e = "{\"error\":\"text is required\"}";
