@@ -17,6 +17,86 @@
 
 namespace ptts {
 
+inline std::vector<float> time_stretch_wsola(const std::vector<float>& in, float speed, int sr = 24000) {
+    if (in.empty() || std::fabs(speed - 1.0f) < 1e-3f) return in;
+    speed = std::max(0.5f, std::min(2.0f, speed));
+    const int win = (sr * 20) / 1000;      // 480 samples (20 ms @ 24 kHz)
+    const int hop_s = win / 2;             // 240 samples (10 ms synthesis hop)
+    const int search = hop_s / 2;          // +-120 samples (+-5 ms search)
+    const int n_in = static_cast<int>(in.size());
+    if (n_in < win + search + 2) return in;
+
+    // Periodic Hann window: w[i] + w[i + hop_s] == 1.0 (exact COLA)
+    std::vector<float> hann(win);
+    const double two_pi = 6.28318530717958647692;
+    for (int i = 0; i < win; ++i) {
+        hann[i] = 0.5f * (1.0f - static_cast<float>(std::cos(two_pi * i / win)));
+    }
+
+    const int est_out = static_cast<int>(std::ceil(n_in / speed)) + win;
+    std::vector<float> out(est_out, 0.0f);
+    std::vector<float> wsum(est_out, 0.0f);
+
+    int out_pos = 0;
+    int prev_in = 0;
+    double in_pos_d = 0.0;
+
+    // Seed first frame directly
+    for (int i = 0; i < win; ++i) {
+        out[i] += in[i] * hann[i];
+        wsum[i] += hann[i];
+    }
+    out_pos += hop_s;
+    in_pos_d += hop_s * static_cast<double>(speed);
+
+    while (true) {
+        int nominal = static_cast<int>(std::llround(in_pos_d));
+        if (nominal + win >= n_in) break;
+
+        // Natural continuation of previous frame starts at prev_in + hop_s
+        int ref_start = prev_in + hop_s;
+        int best_in = nominal;
+        if (ref_start + hop_s <= n_in) {
+            int lo = std::max(0, nominal - search);
+            int hi = std::min(n_in - win, nominal + search);
+            double best_corr = -1e30;
+            for (int cand = lo; cand <= hi; ++cand) {
+                double dot = 0.0, e_cand = 1e-12;
+                for (int i = 0; i < hop_s; i += 2) {
+                    double r = in[ref_start + i];
+                    double c = in[cand + i];
+                    dot += r * c;
+                    e_cand += c * c;
+                }
+                double score = dot / std::sqrt(e_cand);
+                if (score > best_corr) {
+                    best_corr = score;
+                    best_in = cand;
+                }
+            }
+        }
+
+        if (out_pos + win > static_cast<int>(out.size())) {
+            out.resize(out_pos + win + hop_s, 0.0f);
+            wsum.resize(out.size(), 0.0f);
+        }
+        for (int i = 0; i < win; ++i) {
+            out[out_pos + i] += in[best_in + i] * hann[i];
+            wsum[out_pos + i] += hann[i];
+        }
+        prev_in = best_in;
+        out_pos += hop_s;
+        in_pos_d += hop_s * static_cast<double>(speed);
+    }
+
+    int final_len = std::min(static_cast<int>(out.size()), out_pos + hop_s);
+    out.resize(final_len);
+    for (int i = 0; i < final_len; ++i) {
+        if (wsum[i] > 1e-4f) out[i] /= wsum[i];
+    }
+    return out;
+}
+
 inline std::vector<uint8_t> encode_wav_pcm16_bytes(const std::vector<float>& samples, int sr = 24000) {
     uint32_t data_bytes = static_cast<uint32_t>(samples.size() * 2);
     uint32_t riff_size = 36 + data_bytes;
@@ -129,6 +209,33 @@ private:
         return body.substr(val_start, val_end - val_start);
     }
 
+    static float extract_json_float(const std::string& body, const std::string& key, float fallback) {
+        std::string needle = "\"" + key + "\"";
+        size_t p = body.find(needle);
+        if (p == std::string::npos) return fallback;
+        p = body.find(':', p + needle.size());
+        if (p == std::string::npos) return fallback;
+        ++p;
+        while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\n' || body[p] == '\r' || body[p] == '"')) ++p;
+        if (p >= body.size()) return fallback;
+        try {
+            size_t end = 0;
+            float v = std::stof(body.substr(p), &end);
+            return end > 0 ? v : fallback;
+        } catch (...) {
+            return fallback;
+        }
+    }
+
+    static float parse_float_or(const std::string& s, float fallback) {
+        if (s.empty()) return fallback;
+        try {
+            return std::stof(s);
+        } catch (...) {
+            return fallback;
+        }
+    }
+
     static std::string extract_json_str(const std::string& body, const std::string& key) {
         std::string needle = "\"" + key + "\"";
         size_t p = body.find(needle);
@@ -206,6 +313,8 @@ private:
         }
         if (method == "POST" && (path == "/tts" || path == "/v1/audio/speech")) {
             std::string text, voice;
+            float temp = 0.3f;
+            float speed = 1.0f;
             size_t bpos = header.find("boundary=");
             if (bpos != std::string::npos) {
                 size_t bend = header.find_first_of("\r\n;", bpos + 9);
@@ -215,12 +324,21 @@ private:
                 text = extract_multipart_field(body, boundary, "text");
                 voice = extract_multipart_field(body, boundary, "voice_url");
                 if (voice.empty()) voice = extract_multipart_field(body, boundary, "voice");
+                std::string t_str = extract_multipart_field(body, boundary, "temperature");
+                if (t_str.empty()) t_str = extract_multipart_field(body, boundary, "temp");
+                temp = parse_float_or(t_str, 0.3f);
+                speed = parse_float_or(extract_multipart_field(body, boundary, "speed"), 1.0f);
             } else {
                 text = extract_json_str(body, "text");
                 if (text.empty()) text = extract_json_str(body, "input");
                 voice = extract_json_str(body, "voice_url");
                 if (voice.empty()) voice = extract_json_str(body, "voice");
+                temp = extract_json_float(body, "temperature",
+                                          extract_json_float(body, "temp", 0.3f));
+                speed = extract_json_float(body, "speed", 1.0f);
             }
+            temp = std::max(0.0f, std::min(1.5f, temp));
+            speed = std::max(0.5f, std::min(2.0f, speed));
             if (voice.empty()) voice = default_voice_;
             if (text.empty()) {
                 std::string e = "{\"error\":\"text is required\"}";
@@ -237,13 +355,17 @@ private:
                     send_resp(fd, 400, "Bad Request", "application/json", e.data(), e.size());
                     return;
                 }
-                pcm = eng_.synthesize(voice, text, 0.3f, -4.0f, 350, true, 0);
+                pcm = eng_.synthesize(voice, text, temp, -4.0f, 350, true, 0);
+            }
+            if (std::fabs(speed - 1.0f) >= 1e-3f) {
+                pcm = time_stretch_wsola(pcm, speed, EngineT::SAMPLE_RATE);
             }
             auto wav = encode_wav_pcm16_bytes(pcm, EngineT::SAMPLE_RATE);
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             double dur = pcm.size() / 24000.0;
-            std::cout << "[POST " << path << "] voice=" << voice << " dur=" << dur
+            std::cout << "[POST " << path << "] voice=" << voice << " temp=" << temp
+                      << " speed=" << speed << " dur=" << dur
                       << "s gen=" << ms << "ms (" << (dur * 1000.0 / ms) << "x RT)\n" << std::flush;
             send_resp(fd, 200, "OK", "audio/wav", wav.data(), wav.size(),
                       "Content-Disposition: attachment; filename=generated_speech.wav\r\n");
