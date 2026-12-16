@@ -49,7 +49,8 @@ Built for near-zero-latency local audio generation with native BF16 `safetensors
 - **Direct `.safetensors` mmap loading:** reads Kyutai's native BF16 `model.safetensors` (`219 MB`) and pre-exported voice states (`*.safetensors` from `pocket-tts export-voice`) directly with no weight conversion.
 - **Dynamic voice loading:** preloads all `*.safetensors` in a voices directory and discovers newly added voices on demand without restarting the server.
 - **Clean audio output:** writes standard 44-byte RIFF/WAV headers (24 kHz 16-bit mono PCM) and applies built-in loudness normalization (`-18 dBFS` RMS target with `-1.5 dBFS` peak ceiling).
-- **Drop-in HTTP server:** exposes `GET /health`, `GET /voices`, `POST /tts` (`multipart/form-data` or JSON), and `POST /v1/audio/speech` (OpenAI-compatible JSON).
+- **Per-request presentation controls:** supports `temperature` (`[0.0, 1.5]`, default `0.3`) for FlowLM expressiveness and `speed` (`[0.5, 2.0]`, default `1.0`) via a built-in pure-C++ 20 ms Hann-windowed WSOLA pitch-preserving time-stretch (bypassed at `1.0` for raw Mimi output).
+- **Drop-in HTTP server:** exposes `GET /health`, `GET /voices`, `POST /tts` (`multipart/form-data` or JSON), and `POST /v1/audio/speech` (OpenAI-compatible JSON), with automatic JSON `\uXXXX` escape decoding and typographic Unicode punctuation normalization (em/en dashes, curly quotes, ellipses, emojis).
 
 ## Building
 
@@ -147,12 +148,26 @@ curl -sf -X POST http://localhost:8000/tts \
   -F "voice_url=my_voice" \
   -o out.wav
 
-# Synthesize via OpenAI-compatible JSON
+# Synthesize via OpenAI-compatible JSON (with optional temperature & speed)
 curl -sf -X POST http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"input":"Hello world.","voice":"my_voice"}' \
+  -d '{"input":"Hello world!","voice":"my_voice","temperature":0.7,"speed":1.0}' \
   -o out.wav
 ```
+
+## Controlling Presentation & Expressiveness
+
+Kyutai Pocket TTS uses a plain SentencePiece text tokenizer and does **not** support inline control tags (e.g., `[whisper]`, `[angry]`, or SSML — bracketed tags will be read literally). Instead, combine four levers for wide expressive range:
+
+1. **`temperature` (`0.0 – 1.5`, default `0.3`):** Controls FlowLM sampling expressiveness (also accepted as `temp` in JSON or multipart form fields).
+   - `0.3`: calm, steady, consistent delivery.
+   - `0.6 – 0.7`: natural conversational warmth and inflection.
+   - `0.85 – 0.95`: energetic, animated, expressive delivery (note: higher temperature also slightly quickens the model's natural pacing).
+2. **`speed` (`0.5 – 2.0`, default `1.0`):** Pure-C++ 20 ms Hann-windowed WSOLA pitch-preserving time-stretch.
+   - At `1.0`, WSOLA is bypassed completely for zero-artifact raw Mimi output.
+   - Small nudges (`0.95 – 1.10`) work cleanly for pacing tweaks; larger shifts can introduce subtle time-stretch artifacts on sustained vowels.
+3. **Punctuation & phrasing:** Pocket TTS responds well to sentence length, pauses (`...`, `,`), and question marks.
+4. **Mood-specific exemplars:** Because the server hot-loads `*.safetensors` voices and switches voices per request with zero overhead, registering 2–3 exemplars of the same speaker in different emotional registers (e.g. `narrator`, `narrator_hushed`, `narrator_urgent`) gives dramatic shifts while preserving speaker identity.
 
 ## Architecture
 
