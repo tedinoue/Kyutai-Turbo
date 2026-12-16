@@ -1,5 +1,7 @@
 # Kyutai-Turbo
 
+> **Attribution:** Kyutai-Turbo is an independent, community-built native inference runtime for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** by **[Kyutai Labs](https://kyutai.org/)**. The model architecture, pretrained weights ([`kyutai/pocket-tts`](https://huggingface.co/kyutai/pocket-tts)), tokenizer, and original reference implementation are entirely the work of Kyutai Labs. This repository provides zero-Python C++20 (CUDA & CPU) and Rust inference engines that load Kyutai's official weights directly — no model weights are redistributed here.
+
 ![Kyutai-Turbo Four-Way Engine Comparison](assets/kyutai_turbo_comparison.png)
 
 Standalone, zero-Python **C++20** (**CUDA + CUDA Graphs** and **CPU SIMD + OpenMP**) and **zero-dependency Rust** (**CPU SIMD + lock-free thread pool**) inference engines and HTTP servers for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
