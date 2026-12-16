@@ -1,54 +1,71 @@
 # Kyutai-Turbo
 
-A standalone, zero-Python **C++20 + CUDA** inference engine and HTTP server for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
+Standalone, zero-Python **C++20** inference engines (both **CUDA + CUDA Graphs** and **pure CPU SIMD + OpenMP**) and HTTP server for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
 
-Built for near-zero-latency local audio generation with **CUDA Graphs**, native BF16 `safetensors` memory-mapping, warp-reduced BF16 GEMV kernels, built-in loudness normalization, and a drop-in HTTP API — compiled into a single **~1.4 MB** binary.
+Built for near-zero-latency local audio generation with native BF16 `safetensors` memory-mapping, built-in loudness normalization, and a drop-in HTTP API — compiled into a **`1.4 MB` GPU binary** (`kyutai_turbo`) or a **`213 KB` CPU-only binary** (`kyutai_turbo_cpu`).
 
 ## Benchmarks & Footprint
 
-Measured on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)** against the official Python `pocket-tts` CPU runtime on identical cloned voices and prompts:
+Measured on a laptop (**Intel/x86_64 CPU + NVIDIA GeForce RTX 3060 Laptop GPU, 6 GB VRAM, `sm_86`**) against the official Python `pocket-tts` CPU runtime on identical cloned voices and prompts:
 
-| Metric | Python `pocket-tts` (CPU) | **Kyutai-Turbo (RTX 3060 + CUDA Graphs)** |
-|---|---:|---:|
-| **Binary / Runtime** | Python + PyTorch (~3 GB venv) | **`1.4 MB` single binary** (zero Python) |
-| **GPU VRAM (total resident)** | `0 MiB` | **`485 MiB`** *(model + 4 voices + CUDA Graphs + workspace)* |
-| **Host RAM (RSS)** | `860 – 1,966 MiB` | **`332 MiB`** |
-| **Server cold start** | `~5.0 s` | **`1.26 s`** *(loads model + 4 voices + graph warmup)* |
-| **5.12 s clip** | `1,726 ms` (`2.7x` RT) | **`188.7 ms`** (**`27.1x` RT**, `RTF 0.037`) |
-| **6.32 s clip** | `2,259 ms` (`2.7x` RT) | **`225.6 ms`** (**`28.0x` RT**, `RTF 0.036`) |
-| **8.72 s clip** | `3,234 ms` (`2.7x` RT) | **`313.1 ms`** (**`27.9x` RT**, `RTF 0.036`) |
-| **Per-frame time (`80 ms` chunk)** | `~29 ms` | **`~2.9 ms`** |
+| Metric | Python `pocket-tts` (CPU) | **`kyutai_turbo_cpu` (C++20 AVX2 + OpenMP)** | **`kyutai_turbo` (RTX 3060 + CUDA Graphs)** |
+|---|---:|---:|---:|
+| **Binary / Runtime** | Python + PyTorch (~3 GB venv) | **`213 KB` single binary** (zero Python/GPU) | **`1.4 MB` single binary** (zero Python) |
+| **GPU VRAM (total resident)** | `0 MiB` | **`0 MiB`** | **`485 MiB`** *(model + 4 voices + graphs)* |
+| **Host RAM (RSS)** | `860 – 1,966 MiB` | **`442 MiB`** | **`332 MiB`** |
+| **Cold load (model + voice)** | `~5,000 ms` | **`152 – 168 ms`** | **`230 ms`** *(server ready w/ 4 voices: `1.26 s`)* |
+| **5.12 s clip** | `1,726 ms` (`2.7x` RT) | **`1,291 ms`** (**`4.0x` RT**, `RTF 0.25`) | **`188.7 ms`** (**`27.1x` RT**, `RTF 0.037`) |
+| **6.32 s clip** | `2,259 ms` (`2.7x` RT) | **`1,559 ms`** (**`4.1x` RT**, `RTF 0.25`) | **`225.6 ms`** (**`28.0x` RT**, `RTF 0.036`) |
+| **8.72 s clip** | `3,234 ms` (`2.7x` RT) | **`2,192 ms`** (**`4.0x` RT**, `RTF 0.25`) | **`313.1 ms`** (**`27.9x` RT**, `RTF 0.036`) |
+| **Per-frame time (`80 ms` chunk)** | `~29 ms` | **`~20 ms`** | **`~2.9 ms`** |
 
-Numerical parity verified layer-by-layer against PyTorch (`frame 0: latent max_abs_err = 0.000221`, `waveform max_abs_err = 0.000024`).
+Numerical parity verified layer-by-layer against PyTorch (`kyutai_turbo_cpu`: `latent mean_abs_err = 0.000004`, `max_abs_err = 0.000065`; `kyutai_turbo` CUDA: `frame 0 latent max_abs_err = 0.000221`, `waveform max_abs_err = 0.000024`).
 
 ## Key Features
 
-- **Zero runtime dependencies beyond CUDA & cuBLAS:** no Python, PyTorch, ONNX Runtime, or external JSON/HTTP libraries.
+- **Two optimized native binaries from one repo:**
+  - `make cuda` -> **`kyutai_turbo`** (`1.4 MB`, NVIDIA GPU + CUDA Graphs + warp-reduced BF16 GEMV + cuBLAS)
+  - `make cpu` -> **`kyutai_turbo_cpu`** (`213 KB`, pure C++20 + OpenMP + AVX2/FMA on x86_64 & NEON on ARM64; runs on Linux, Intel macOS, and Apple Silicon with zero GPU and zero Python)
+- **Zero runtime dependencies:** no Python, PyTorch, ONNX Runtime, or external JSON/HTTP libraries.
 - **Direct `.safetensors` mmap loading:** reads Kyutai's native BF16 `model.safetensors` (`219 MB`) and pre-exported voice states (`*.safetensors` from `pocket-tts export-voice`) directly with no weight conversion.
-- **CUDA Graphs decode loop:** captures the full per-frame FlowLM (6 layers) + 1-step LSD FlowNet (6 ResBlocks) + Mimi decoder (upsample + 2-layer causal transformer + SEANetDecoder) into two alternating CUDA Graphs (`1` graph launch per `80 ms` audio frame).
-- **Dynamic voice loading:** preloads all `*.safetensors` in a voices directory into GPU memory and discovers newly added voices on demand without restarting the server.
+- **Dynamic voice loading:** preloads all `*.safetensors` in a voices directory and discovers newly added voices on demand without restarting the server.
 - **Clean audio output:** writes standard 44-byte RIFF/WAV headers (24 kHz 16-bit mono PCM) and applies built-in loudness normalization (`-18 dBFS` RMS target with `-1.5 dBFS` peak ceiling).
 - **Drop-in HTTP server:** exposes `GET /health`, `GET /voices`, `POST /tts` (`multipart/form-data` or JSON), and `POST /v1/audio/speech` (OpenAI-compatible JSON).
 
 ## Building
 
-Requires CUDA Toolkit (`nvcc` + `libcublas`) and a C++20 compiler (`g++`).
+### CPU-only (Linux, Intel macOS, Apple Silicon — no CUDA needed)
+
+Requires any C++20 compiler (`g++` or `clang++` with OpenMP):
+
+```bash
+make cpu
+```
+
+*(On macOS with Homebrew LLVM: `make cpu CXX=clang++ CXXFLAGS="-O3 -std=c++20 -mcpu=native -Xpreprocessor -fopenmp -lomp -pthread"`.)*
+
+### NVIDIA GPU (CUDA + CUDA Graphs)
+
+Requires CUDA Toolkit (`nvcc` + `libcublas`) and `g++`:
 
 ```bash
 # RTX 30xx (Ampere)
-make ARCH=sm_86
+make cuda ARCH=sm_86
 
 # RTX 40xx (Ada Lovelace)
-make ARCH=sm_89
+make cuda ARCH=sm_89
 
 # H100 (Hopper)
-make ARCH=sm_90
+make cuda ARCH=sm_90
 
 # RTX 50xx / Blackwell
-make ARCH=sm_120
+make cuda ARCH=sm_120
 
 # NVIDIA DGX Spark (GB10)
-make ARCH=sm_121a
+make cuda ARCH=sm_121a
+
+# Build both GPU and CPU binaries
+make all ARCH=sm_86
 ```
 
 ## Model Weights & Voices
@@ -62,6 +79,8 @@ Kyutai-Turbo reads the official [Kyutai Pocket TTS](https://huggingface.co/kyuta
 
 ## Usage
 
+Both `kyutai_turbo` (GPU) and `kyutai_turbo_cpu` (CPU) accept the **exact same CLI and HTTP API**:
+
 ### Single-shot CLI synthesis
 
 ```bash
@@ -69,7 +88,7 @@ Kyutai-Turbo reads the official [Kyutai Pocket TTS](https://huggingface.co/kyuta
   /path/to/model.safetensors \
   /path/to/tokenizer.json \
   /path/to/voice.safetensors \
-  "Hello from Kyutai-Turbo running on CUDA Graphs." \
+  "Hello from Kyutai-Turbo." \
   out.wav
 ```
 
@@ -82,6 +101,8 @@ Kyutai-Turbo reads the official [Kyutai Pocket TTS](https://huggingface.co/kyuta
   /path/to/voices_dir \
   0.0.0.0 8000 my_voice
 ```
+
+*(Swap `./kyutai_turbo` for `./kyutai_turbo_cpu` for CPU-only serving.)*
 
 Endpoints:
 
@@ -111,12 +132,13 @@ curl -sf -X POST http://localhost:8000/v1/audio/speech \
 |---|---|
 | `safetensors.hpp` | Zero-copy `mmap` `.safetensors` parser (BF16/F32/I64) |
 | `tokenizer.hpp` | Zero-dependency Unigram Viterbi tokenizer for `tokenizer.json` |
-| `kernels.cuh` | Warp-reduced BF16 GEMV, cuBLAS GEMM, LayerNorm, interleaved RoPE, causal SDPA, AdaLN, streaming Conv1d / ConvTranspose1d |
-| `engine.cuh` | FlowLM + 1-step LSD FlowNet + Mimi decoder + CUDA Graph capture |
-| `server.hpp` | POSIX HTTP server (`/health`, `/voices`, `/tts`, `/v1/audio/speech`) |
-| `main.cu` | CLI entry point (`--synth`, `--serve`, `--parity`) |
+| `kernels.cuh` | CUDA warp-reduced BF16 GEMV, cuBLAS GEMM, LayerNorm, RoPE, causal SDPA, AdaLN, streaming Conv1d / ConvTranspose1d |
+| `engine.cuh` | GPU FlowLM + 1-step LSD FlowNet + Mimi decoder + CUDA Graph capture |
+| `engine_cpu.hpp` | Pure C++20 CPU FlowLM + FlowNet + Mimi decoder with AVX2/FMA & NEON SIMD + OpenMP |
+| `server.hpp` | Shared POSIX HTTP server (`/health`, `/voices`, `/tts`, `/v1/audio/speech`) |
+| `main.cu` / `main_cpu.cpp` | GPU and CPU CLI/server entry points (`--synth`, `--serve`, `--parity`) |
 
 ## Credits & License
 
 - Model architecture and weights by [Kyutai Labs](https://github.com/kyutai-labs/pocket-tts).
-- This C++20/CUDA engine is released under the [MIT License](LICENSE).
+- This C++20/CUDA & CPU engine is released under the [MIT License](LICENSE).

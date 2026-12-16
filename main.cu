@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
         std::string def_v = (argc > 7) ? argv[7] : (eng.list_voices().empty() ? "" : eng.list_voices().front());
         // Warm up CUDA graphs once before serving
         (void)eng.synthesize(def_v, "Ready.", 0.3f, -4.0f, 32, true, 1);
-        ptts::PocketHTTPServer srv(eng, voices_dir, def_v);
+        ptts::PocketHTTPServer<ptts::PocketTTSEngine> srv(eng, voices_dir, def_v, "kyutai-turbo", true);
         srv.serve(host, port);
         return 0;
     }

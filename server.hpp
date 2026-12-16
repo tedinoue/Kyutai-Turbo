@@ -1,13 +1,15 @@
 #pragma once
-#include "engine.cuh"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <netinet/in.h>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -34,10 +36,13 @@ inline std::vector<uint8_t> encode_wav_pcm16_bytes(const std::vector<float>& sam
     return out;
 }
 
+template <typename EngineT>
 class PocketHTTPServer {
 public:
-    PocketHTTPServer(PocketTTSEngine& eng, std::string voices_dir, std::string default_voice)
-        : eng_(eng), voices_dir_(std::move(voices_dir)), default_voice_(std::move(default_voice)) {}
+    PocketHTTPServer(EngineT& eng, std::string voices_dir, std::string default_voice,
+                     std::string engine_tag = "kyutai-turbo", bool cuda_graphs = true)
+        : eng_(eng), voices_dir_(std::move(voices_dir)), default_voice_(std::move(default_voice)),
+          engine_tag_(std::move(engine_tag)), cuda_graphs_(cuda_graphs) {}
 
     void serve(const std::string& host, int port) {
         int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -69,9 +74,11 @@ public:
     }
 
 private:
-    PocketTTSEngine& eng_;
+    EngineT& eng_;
     std::string voices_dir_;
     std::string default_voice_;
+    std::string engine_tag_;
+    bool cuda_graphs_ = true;
     std::mutex mu_;
 
     void sync_new_voices_locked() {
@@ -177,7 +184,8 @@ private:
         rl >> method >> path;
 
         if (method == "GET" && path == "/health") {
-            std::string j = "{\"status\":\"healthy\",\"engine\":\"kyutai-turbo\",\"cuda_graphs\":true}";
+            std::string j = "{\"status\":\"healthy\",\"engine\":\"" + engine_tag_ +
+                            "\",\"cuda_graphs\":" + (cuda_graphs_ ? "true" : "false") + "}";
             send_resp(fd, 200, "OK", "application/json", j.data(), j.size());
             return;
         }
@@ -231,7 +239,7 @@ private:
                 }
                 pcm = eng_.synthesize(voice, text, 0.3f, -4.0f, 350, true, 0);
             }
-            auto wav = encode_wav_pcm16_bytes(pcm, PocketTTSEngine::SAMPLE_RATE);
+            auto wav = encode_wav_pcm16_bytes(pcm, EngineT::SAMPLE_RATE);
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             double dur = pcm.size() / 24000.0;
