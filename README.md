@@ -1,8 +1,11 @@
 # Kyutai-Turbo
 
-Standalone, zero-Python **C++20** inference engines (both **CUDA + CUDA Graphs** and **pure CPU SIMD + OpenMP**) and HTTP server for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
+Standalone, zero-Python **C++20** (**CUDA + CUDA Graphs** and **CPU SIMD + OpenMP**) and **zero-dependency Rust** (**CPU SIMD + lock-free thread pool**) inference engines and HTTP servers for **[Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts)** (109.5M parameters, zero-shot voice cloning).
 
-Built for near-zero-latency local audio generation with native BF16 `safetensors` memory-mapping, built-in loudness normalization, and a drop-in HTTP API — compiled into a **`1.4 MB` GPU binary** (`kyutai_turbo`) or a **`213 KB` CPU-only binary** (`kyutai_turbo_cpu`).
+Built for near-zero-latency local audio generation with native BF16 `safetensors` loading, built-in loudness normalization, and a drop-in HTTP API — pick whichever binary fits your machine:
+- **`kyutai_turbo`** (`1.4 MB`, C++20/CUDA + CUDA Graphs) — **27–28x real-time**, `485 MiB` VRAM
+- **`kyutai_turbo_cpu`** (`213 KB`, C++20 + AVX2/NEON + OpenMP) — **4.0x real-time** on x86 laptop CPU, `442 MiB` RAM
+- **`kyutai_turbo_rs`** (`581 KB`, pure Rust stdlib + AVX2/NEON, **zero external crates**) — matches C++20 speed (`1.65x` vs `1.64x` RT head-to-head on ARM64 NEON), `409 MiB` RAM, memory-safe HTTP/safetensors parser, builds everywhere with `cargo build --release`
 
 ## Benchmarks & Footprint
 
@@ -34,7 +37,16 @@ Numerical parity verified layer-by-layer against PyTorch (`kyutai_turbo_cpu`: `l
 
 ## Building
 
-### CPU-only (Linux, Intel macOS, Apple Silicon — no CUDA needed)
+### Pure Rust CPU-only (zero external crates — Linux, macOS Intel/Apple Silicon, Windows)
+
+```bash
+make rust
+# Binary at: rust/target/release/kyutai_turbo_rs (~581 KB stripped)
+```
+
+Head-to-head on ARM64 NEON (same model, voice, and prompt): `kyutai_turbo_rs` (`1.65x` RT, `409 MiB` RSS, `217 ms` load, `latent mean_abs_err = 0.000005` vs PyTorch) matches `kyutai_turbo_cpu` (`1.64x` RT, `441 MiB` RSS).
+
+### CPU-only C++20 (Linux, Intel macOS, Apple Silicon — no CUDA needed)
 
 Requires any C++20 compiler (`g++` or `clang++` with OpenMP):
 
@@ -135,8 +147,9 @@ curl -sf -X POST http://localhost:8000/v1/audio/speech \
 | `kernels.cuh` | CUDA warp-reduced BF16 GEMV, cuBLAS GEMM, LayerNorm, RoPE, causal SDPA, AdaLN, streaming Conv1d / ConvTranspose1d |
 | `engine.cuh` | GPU FlowLM + 1-step LSD FlowNet + Mimi decoder + CUDA Graph capture |
 | `engine_cpu.hpp` | Pure C++20 CPU FlowLM + FlowNet + Mimi decoder with AVX2/FMA & NEON SIMD + OpenMP |
-| `server.hpp` | Shared POSIX HTTP server (`/health`, `/voices`, `/tts`, `/v1/audio/speech`) |
-| `main.cu` / `main_cpu.cpp` | GPU and CPU CLI/server entry points (`--synth`, `--serve`, `--parity`) |
+| `server.hpp` | Shared C++ POSIX HTTP server (`/health`, `/voices`, `/tts`, `/v1/audio/speech`) |
+| `main.cu` / `main_cpu.cpp` | GPU and CPU C++ CLI/server entry points (`--synth`, `--serve`, `--parity`) |
+| `rust/` | Zero-dependency pure-Rust crate (`safetensors.rs`, `tokenizer.rs`, `engine.rs`, `server.rs`, `main.rs`) |
 
 ## Credits & License
 

@@ -1,0 +1,14 @@
+[package]
+name = "kyutai_turbo_rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust SIMD CPU inference engine and HTTP server for Kyutai Pocket TTS"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

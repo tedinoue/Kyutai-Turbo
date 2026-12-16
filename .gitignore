@@ -1,5 +1,7 @@
 kyutai_turbo
 kyutai_turbo_cpu
+rust/target/
+rust/Cargo.lock
 *.o
 *.wav
 *.mp3
