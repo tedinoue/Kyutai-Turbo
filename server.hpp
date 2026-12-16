@@ -1,0 +1,249 @@
+#pragma once
+#include "engine.cuh"
+#include <arpa/inet.h>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <netinet/in.h>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+namespace ptts {
+
+inline std::vector<uint8_t> encode_wav_pcm16_bytes(const std::vector<float>& samples, int sr = 24000) {
+    uint32_t data_bytes = static_cast<uint32_t>(samples.size() * 2);
+    uint32_t riff_size = 36 + data_bytes;
+    uint16_t audio_fmt = 1, channels = 1, bits = 16, block_align = 2;
+    uint32_t fmt_size = 16, sample_rate = sr, byte_rate = sr * 2;
+    std::vector<uint8_t> out(44 + data_bytes);
+    uint8_t* p = out.data();
+    auto w = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
+    w("RIFF", 4); w(&riff_size, 4); w("WAVEfmt ", 8); w(&fmt_size, 4);
+    w(&audio_fmt, 2); w(&channels, 2); w(&sample_rate, 4); w(&byte_rate, 4);
+    w(&block_align, 2); w(&bits, 2); w("data", 4); w(&data_bytes, 4);
+    int16_t* pcm = reinterpret_cast<int16_t*>(p);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        float s = std::max(-1.0f, std::min(1.0f, samples[i]));
+        pcm[i] = static_cast<int16_t>(std::lrintf(s * 32767.0f));
+    }
+    return out;
+}
+
+class PocketHTTPServer {
+public:
+    PocketHTTPServer(PocketTTSEngine& eng, std::string voices_dir, std::string default_voice)
+        : eng_(eng), voices_dir_(std::move(voices_dir)), default_voice_(std::move(default_voice)) {}
+
+    void serve(const std::string& host, int port) {
+        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) throw std::runtime_error("socket() failed");
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+        if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            ::close(srv);
+            throw std::runtime_error("bind() failed on " + host + ":" + std::to_string(port));
+        }
+        if (::listen(srv, 64) < 0) {
+            ::close(srv);
+            throw std::runtime_error("listen() failed");
+        }
+        std::cout << "kyutai-turbo HTTP server listening on http://" << host << ":" << port
+                  << " (default_voice=" << default_voice_ << ")\n" << std::flush;
+
+        while (true) {
+            int fd = ::accept(srv, nullptr, nullptr);
+            if (fd < 0) continue;
+            handle_client(fd);
+            ::close(fd);
+        }
+    }
+
+private:
+    PocketTTSEngine& eng_;
+    std::string voices_dir_;
+    std::string default_voice_;
+    std::mutex mu_;
+
+    void sync_new_voices_locked() {
+        if (voices_dir_.empty() || !std::filesystem::is_directory(voices_dir_)) return;
+        for (const auto& entry : std::filesystem::directory_iterator(voices_dir_)) {
+            if (entry.path().extension() == ".safetensors") {
+                std::string name = entry.path().stem().string();
+                if (!eng_.has_voice(name)) {
+                    eng_.load_voice(name, entry.path().string());
+                    std::cout << "Dynamically loaded voice: " << name << "\n" << std::flush;
+                }
+            }
+        }
+    }
+
+    static void send_all(int fd, const void* buf, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        while (len > 0) {
+            ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            p += n; len -= static_cast<size_t>(n);
+        }
+    }
+
+    static void send_resp(int fd, int code, const char* status, const char* ctype,
+                          const void* body, size_t len, const std::string& extra_hdr = "") {
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 " << code << " " << status << "\r\n"
+            << "Content-Type: " << ctype << "\r\n"
+            << "Content-Length: " << len << "\r\n"
+            << extra_hdr
+            << "Connection: close\r\n\r\n";
+        std::string h = hdr.str();
+        send_all(fd, h.data(), h.size());
+        if (len > 0) send_all(fd, body, len);
+    }
+
+    static std::string extract_multipart_field(const std::string& body, const std::string& boundary, const std::string& name) {
+        std::string needle = "name=\"" + name + "\"";
+        size_t pos = body.find(needle);
+        if (pos == std::string::npos) return "";
+        size_t val_start = body.find("\r\n\r\n", pos);
+        if (val_start == std::string::npos) return "";
+        val_start += 4;
+        std::string delim = "\r\n--" + boundary;
+        size_t val_end = body.find(delim, val_start);
+        if (val_end == std::string::npos) val_end = body.size();
+        return body.substr(val_start, val_end - val_start);
+    }
+
+    static std::string extract_json_str(const std::string& body, const std::string& key) {
+        std::string needle = "\"" + key + "\"";
+        size_t p = body.find(needle);
+        if (p == std::string::npos) return "";
+        p = body.find(':', p + needle.size());
+        if (p == std::string::npos) return "";
+        p = body.find('"', p + 1);
+        if (p == std::string::npos) return "";
+        ++p;
+        std::string out;
+        while (p < body.size() && body[p] != '"') {
+            if (body[p] == '\\' && p + 1 < body.size()) { ++p; out.push_back(body[p]); }
+            else out.push_back(body[p]);
+            ++p;
+        }
+        return out;
+    }
+
+    void handle_client(int fd) {
+        std::string req;
+        req.reserve(8192);
+        char buf[4096];
+        size_t hdr_end = std::string::npos;
+        size_t content_len = 0;
+
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+            if (hdr_end == std::string::npos) {
+                hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    std::string hlow = req.substr(0, hdr_end);
+                    for (char& c : hlow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    size_t cl = hlow.find("content-length:");
+                    if (cl != std::string::npos) {
+                        content_len = std::stoull(hlow.substr(cl + 15));
+                    }
+                    if (hlow.find("expect: 100-continue") != std::string::npos && req.size() < hdr_end + 4 + content_len) {
+                        const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+                        send_all(fd, cont, std::strlen(cont));
+                    }
+                }
+            }
+            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+        }
+        if (hdr_end == std::string::npos) return;
+
+        std::string header = req.substr(0, hdr_end);
+        std::string body = req.substr(hdr_end + 4, content_len);
+        std::istringstream rl(header);
+        std::string method, path;
+        rl >> method >> path;
+
+        if (method == "GET" && path == "/health") {
+            std::string j = "{\"status\":\"healthy\",\"engine\":\"kyutai-turbo\",\"cuda_graphs\":true}";
+            send_resp(fd, 200, "OK", "application/json", j.data(), j.size());
+            return;
+        }
+        if (method == "GET" && path == "/voices") {
+            std::vector<std::string> vs;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_new_voices_locked();
+                vs = eng_.list_voices();
+            }
+            std::ostringstream j;
+            j << "{\"local\":[";
+            for (size_t i = 0; i < vs.size(); ++i) j << (i ? "," : "") << "\"" << vs[i] << "\"";
+            j << "],\"default\":\"" << default_voice_ << "\"}";
+            std::string s = j.str();
+            send_resp(fd, 200, "OK", "application/json", s.data(), s.size());
+            return;
+        }
+        if (method == "POST" && (path == "/tts" || path == "/v1/audio/speech")) {
+            std::string text, voice;
+            size_t bpos = header.find("boundary=");
+            if (bpos != std::string::npos) {
+                size_t bend = header.find_first_of("\r\n;", bpos + 9);
+                std::string boundary = header.substr(bpos + 9, bend - (bpos + 9));
+                if (!boundary.empty() && boundary.front() == '"' && boundary.back() == '"')
+                    boundary = boundary.substr(1, boundary.size() - 2);
+                text = extract_multipart_field(body, boundary, "text");
+                voice = extract_multipart_field(body, boundary, "voice_url");
+                if (voice.empty()) voice = extract_multipart_field(body, boundary, "voice");
+            } else {
+                text = extract_json_str(body, "text");
+                if (text.empty()) text = extract_json_str(body, "input");
+                voice = extract_json_str(body, "voice_url");
+                if (voice.empty()) voice = extract_json_str(body, "voice");
+            }
+            if (voice.empty()) voice = default_voice_;
+            if (text.empty()) {
+                std::string e = "{\"error\":\"text is required\"}";
+                send_resp(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                return;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<float> pcm;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!eng_.has_voice(voice)) sync_new_voices_locked();
+                if (!eng_.has_voice(voice)) {
+                    std::string e = "{\"error\":\"unknown voice: " + voice + "\"}";
+                    send_resp(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                    return;
+                }
+                pcm = eng_.synthesize(voice, text, 0.3f, -4.0f, 350, true, 0);
+            }
+            auto wav = encode_wav_pcm16_bytes(pcm, PocketTTSEngine::SAMPLE_RATE);
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            double dur = pcm.size() / 24000.0;
+            std::cout << "[POST " << path << "] voice=" << voice << " dur=" << dur
+                      << "s gen=" << ms << "ms (" << (dur * 1000.0 / ms) << "x RT)\n" << std::flush;
+            send_resp(fd, 200, "OK", "audio/wav", wav.data(), wav.size(),
+                      "Content-Disposition: attachment; filename=generated_speech.wav\r\n");
+            return;
+        }
+        std::string e = "{\"error\":\"not found\"}";
+        send_resp(fd, 404, "Not Found", "application/json", e.data(), e.size());
+    }
+};
+
+} // namespace ptts
